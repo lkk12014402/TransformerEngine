@@ -569,6 +569,9 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
     def reset_fp8_meta_tensors(self, fp8_meta_tensors=None) -> None:
         """Reset scales and amaxes."""
 
+        print("=*="*20)
+        print("reset_fp8_meta_tensors....................................................")
+
         def reset(key):
             if key in self.fp8_meta:
                 if fp8_meta_tensors is None:
@@ -619,6 +622,10 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         # Store FP8 state if needed
         state = None
         fp8_checkpoint = self.fp8_meta["fp8_checkpoint"] or self.fp8 or self.fp8_calibration
+
+        print("=="*20)
+        print("fp8_checkpoint: ", fp8_checkpoint)
+        print(self.fp8_meta)
         if fp8_checkpoint:
 
             # Copy tensors to CPU and store
@@ -629,6 +636,9 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
                 state["amax_history_fwd"] = to_cpu(self.fp8_meta["scaling_fwd"].amax_history)
                 state["scale_bwd"] = to_cpu(self.fp8_meta["scaling_bwd"].scale)
                 state["amax_history_bwd"] = to_cpu(self.fp8_meta["scaling_bwd"].amax_history)
+            else:
+                state["scale_fwd"] = to_cpu(self.fp8_meta["scaling_fwd"])
+                print(state["scale_fwd"].shape)
 
             # Store other pickelable values
             extra = {}
@@ -639,6 +649,9 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
                     extra[k] = v
             state["extra_fp8_variables"] = extra
 
+
+        print(state)
+        print(self.fp8_meta)
         # Serialize state into byte tensor
         torch.cuda.synchronize()
         state_serialized = bytearray(pickle.dumps(state))
@@ -647,6 +660,10 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
 
     def set_extra_state(self, state: torch.Tensor) -> None:
         """Load previous state."""
+
+        print("=*="*20)
+        print("set_extra_state....................................................")
+
         if state is None:
             return
 
@@ -663,6 +680,8 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
 
         if state is None:
             return
+
+        print(state)
 
         # Load extra items
         self.fp8_meta.update(state["extra_fp8_variables"])
@@ -688,6 +707,9 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
             copy_tensor(state["amax_history_fwd"], self.fp8_meta["scaling_fwd"].amax_history)
             copy_tensor(state["scale_bwd"], self.fp8_meta["scaling_bwd"].scale)
             copy_tensor(state["amax_history_bwd"], self.fp8_meta["scaling_bwd"].amax_history)
+        else:
+            # copy_tensor(state["scale_fwd"], self.fp8_meta["scaling_fwd"].sca)
+            self.fp8_meta["scaling_fwd"] = state["scale_fwd"].clone()
         torch.cuda.synchronize()
 
     def set_activation_dtype(self, inp: torch.Tensor) -> None:
@@ -1094,22 +1116,40 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         ):
             _fsdp_gather_tensors(fsdp_group, [tensor.data.shape], out)
 
+        #print("get_weight_workspace: ", out)
+
         # Construct workspace if needed
         if out is None:
             if tensor is None or quantizer is None:
                 raise ValueError(
                     "tensor and quantizer kwargs must be provided to construct FP8 workspace"
                 )
+
+            # print("quantizer: ", quantizer)
             out = quantizer.quantize(tensor, dtype=workspace_dtype)
 
             # Update cache
             if cache_name is not None:
                 self._fp8_workspaces[cache_name] = out
+
+            #print("self.fp8_meta: ", self.fp8_meta)
+
+            # state["scale_fwd"] = to_cpu(self.fp8_meta["scaling_fwd"].scale)
+            if isinstance(out, MXFP8TensorBase):
+                self.fp8_meta["scaling_fwd"] = out._rowwise_scale_inv.detach().clone().cpu()
+
+
+            #print("self._fp8_workspaces: ", self._fp8_workspaces)
             return out
 
         # Update workspace if needed
         if skip_update_flag is not None:
             update_workspace = True
+
+        # print("get_weight_workspace: ", out)
+        # exit()
+
+        # print("get_weight_workspace- update_workspace: ", update_workspace)
         if update_workspace:
             if tensor is None:
                 raise ValueError("tensor kwarg must be provided to update FP8 workspace")
@@ -1117,6 +1157,9 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
                 out.quantize_(tensor, noop_flag=skip_update_flag)
             else:
                 tex.quantize(tensor, quantizer, out, skip_update_flag)
+        # print("get_weight_workspace: ", out)
+        if isinstance(out, MXFP8TensorBase):
+            self.fp8_meta["scaling_fwd"] = out._rowwise_scale_inv.detach().clone().cpu()
         return out
 
     def _load_from_state_dict(
