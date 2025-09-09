@@ -66,3 +66,6 @@ def get_all_tensor_types():
         Float8BlockwiseQTensorBase,
     ]
     return all_tensor_types
+
+from .mxfp8_tensor import MXFP8Tensor, MXFP8Quantizer
+from .mxfp4_tensor import MXFP4Tensor, MXFP4Quantizer

@@ -89,3 +89,5 @@ GemmParallelModes = ("row", "column", None)
 dist_group_type = torch.distributed.ProcessGroup
 
 MXFP8_BLOCK_SCALING_SIZE = 32
+
+MXFP4_BLOCK_SCALING_SIZE = 32
