@@ -1,4 +1,5 @@
-# Copyright (c) 2022-2024, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Original Copyright (c) 2022-2024, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Modifications Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 #
 # See LICENSE for license information.
 
@@ -55,6 +56,52 @@ from ..float8_tensor import Float8Tensor
 from ._common import _apply_normalization
 
 __all__ = ["LayerNormMLP"]
+
+
+import mx
+from scipy.linalg import hadamard
+import os
+from contextlib import contextmanager
+
+mxfp4 = mx.MxSpecs()
+mxfp4['scale_bits'] = 8
+mxfp4['w_elem_format'] = 'fp4_e2m1'
+mxfp4['a_elem_format'] = 'fp4_e2m1'
+mxfp4['block_size'] = 32
+mxfp4['bfloat'] = 0
+mxfp4['custom_cuda'] = False
+
+FW_EMULATE_FP8 = int(os.environ.get('FW_EMULATE_FP8', 0))
+print(f'FW EMULATING FP8 WITH BF16: {FW_EMULATE_FP8}')
+BW_USE_MXFP4 = int(os.environ.get('BW_USE_MXFP4', 0))
+print(f'BW USING MXFP4: {BW_USE_MXFP4}')
+FW_USE_MXFP4 = int(os.environ.get('FW_USE_MXFP4', 0))
+print(f'FW USING MXFP4: {FW_USE_MXFP4}')
+
+FW_USE_LOCAL_FP4 = int(os.environ.get('FW_USE_LOCAL_FP4', 0))
+if FW_USE_LOCAL_FP4 == 1:
+    from .fp4_utils import fp4_matmul
+
+# 0 = BF16 BW
+# 1 = RHT + OCP MXFP4
+# 2 = OCP MXFP4
+# 3 = RHT + Scaled/SR MXFP4
+# 4 = Scaled/SR MXFP4
+
+if BW_USE_MXFP4 == 3 or BW_USE_MXFP4 == 4 or FW_USE_MXFP4 == 3 or FW_USE_MXFP4 == 4:
+    mxfp4['round_mx_output'] = 'dither_scale'
+
+HBS = int(os.environ.get('HBS', 64))
+
+@contextmanager
+def emulate_fp8():
+    fp32_matmul_precision = torch.get_float32_matmul_precision()
+    allow_bf16_reduced_precision_reduction = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+    torch.set_float32_matmul_precision("medium")
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+    yield
+    torch.set_float32_matmul_precision(fp32_matmul_precision)
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = allow_bf16_reduced_precision_reduction
 
 
 def _act_func(activation: str):
@@ -122,6 +169,7 @@ class _LayerNormMLP(torch.autograd.Function):
         ub_split_ag: bool,
         ub_atomic_gemm_ag: bool,
         gemm_gelu_fusion: bool,
+        had: torch.Tensor,
     ) -> Union[Tuple[torch.Tensor, ...], torch.Tensor]:
         # Make sure input dimensions are compatible
         in_features = ln_weight.numel()
@@ -291,7 +339,7 @@ class _LayerNormMLP(torch.autograd.Function):
                 ub=ub_obj_lnout if ub_overlap_ag else None,
                 extra_output_tensor=ln_out if ub_overlap_ag else None,
             )
-            if gemm_gelu_fusion:
+            if gemm_gelu_fusion and FW_EMULATE_FP8 == 0:
                 fp8_gemm_args[8] = torch.uint8  # out_dtype
                 fp8_gemm_kwargs.update(
                     dict(
@@ -301,12 +349,77 @@ class _LayerNormMLP(torch.autograd.Function):
                         D_dtype=fp8_dtype_forward,
                     )
                 )
-            fp8_gemm_out = tex.fp8_gemm(*fp8_gemm_args, **fp8_gemm_kwargs)
+            
+            if FW_USE_MXFP4 == 1 or FW_USE_MXFP4 == 3:
+                # Hadamard+SR推理
+                S = (had.T * ((torch.randn(HBS, device=fc1_weight_fp8._data.device) > 0).to(had.dtype) * 2 - 1)).T
+                im_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                                       ln_out_total,
+                                       fp8_meta['scaling_fwd'],
+                                       tex.FP8FwdTensors.GEMM1_INPUT,
+                                       fp8_dtype_forward,
+                                       TE_DType[torch.bfloat16])
+                w_tmp = torch.ops.tex_ts.cast_from_fp8_ts(fc1_weight_fp8._data,
+                                      fp8_meta["scaling_fwd"],
+                                      tex.FP8FwdTensors.GEMM1_WEIGHT,
+                                      fp8_dtype_forward,
+                                      TE_DType[torch.bfloat16])
+                out = mx.matmul(
+                    (im_tmp.reshape(-1, HBS) @ S).reshape(im_tmp.shape),
+                    (w_tmp.reshape(-1, HBS) @ S).reshape(w_tmp.shape).T,
+                    mx_specs=mxfp4)
+                if use_fc1_bias:
+                    fp8_gemm_out = (out + fc1_bias, None)
+                else:
+                    fp8_gemm_out = (out, None)
+
+            elif FW_USE_MXFP4 == 2 or FW_USE_MXFP4 == 4:
+                im_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                                       ln_out_total,
+                                       fp8_meta['scaling_fwd'],
+                                       tex.FP8FwdTensors.GEMM1_INPUT,
+                                       fp8_dtype_forward,
+                                       TE_DType[torch.bfloat16])
+                w_tmp = torch.ops.tex_ts.cast_from_fp8_ts(fc1_weight_fp8._data,
+                                      fp8_meta["scaling_fwd"],
+                                      tex.FP8FwdTensors.GEMM1_WEIGHT,
+                                      fp8_dtype_forward,
+                                      TE_DType[torch.bfloat16])
+                out = mx.matmul(im_tmp, w_tmp.T, mx_specs=mxfp4)
+
+                if use_fc1_bias:
+                    fp8_gemm_out = (out + fc1_bias, None)
+                else:
+                    fp8_gemm_out = (out, None)
+
+
+            elif FW_EMULATE_FP8 > 0:
+                with emulate_fp8():
+                    ln_out_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                        ln_out_total,
+                        fp8_meta["scaling_fwd"].scale_inv,
+                        tex.FP8FwdTensors.GEMM1_INPUT,
+                        fp8_dtype_forward,
+                        TE_DType[torch.bfloat16],
+                    )
+                    w_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                        fc1_weight_fp8._data,
+                        fp8_meta["scaling_fwd"].scale_inv,
+                        tex.FP8FwdTensors.GEMM1_WEIGHT,
+                        fp8_dtype_forward,
+                        TE_DType[torch.bfloat16],
+                    )
+                    if use_fc1_bias:
+                        fp8_gemm_out = (ln_out_tmp @ w_tmp.T + fc1_bias, None)
+                    else:
+                        fp8_gemm_out = (ln_out_tmp @ w_tmp.T, None)
+            else:
+                fp8_gemm_out = tex.fp8_gemm(*fp8_gemm_args, **fp8_gemm_kwargs)
             if not is_grad_enabled:
                 clear_tensor_data(ln_out_total)
 
             # Perform activation
-            if gemm_gelu_fusion:
+            if gemm_gelu_fusion and FW_EMULATE_FP8 == 0:
                 gelu_out, fc1_out = fp8_gemm_out
             else:
                 fc1_out, _ = fp8_gemm_out
@@ -342,28 +455,91 @@ class _LayerNormMLP(torch.autograd.Function):
 
             ub_algo=tex.UbufOverlapAlgo.ATOMIC_GEMM_RS if ub_atomic_gemm_rs else None
             ub_algo=tex.UbufOverlapAlgo.SPLIT_PIPELINED_RS if ub_split_rs else ub_algo
-            _ = tex.fp8_gemm(
-                fc2_weight_fp8._data,
-                fp8_meta["scaling_fwd"].scale_inv,
-                tex.FP8FwdTensors.GEMM2_WEIGHT,
-                fp8_dtype_forward,
-                gelu_out,
-                fp8_meta["scaling_fwd"].scale_inv,
-                tex.FP8FwdTensors.GEMM2_INPUT,
-                fp8_dtype_forward,
-                out_type,
-                get_workspace(),
-                bias=fc2_bias,
-                use_bias=use_fc2_bias,
-                use_split_accumulator=_2X_ACC_FPROP,
-                out=fc2_out,
-                ub_algo=ub_algo,
-                ub=ub_obj_fc2out if ub_split_rs or ub_atomic_gemm_rs else None,
-                extra_output_tensor=rs_out if ub_split_rs or ub_atomic_gemm_rs else None,
-                out_index=fc2_out_index,
-                fp8_meta_tensor = fc2_meta_tensor,
-                D_dtype = fc2_te_type,
-            )
+
+
+            if FW_USE_MXFP4 == 1 or FW_USE_MXFP4 == 3:
+                # Hadamard+SR推理
+                S = (had.T * ((torch.randn(HBS, device=fc2_weight_fp8._data.device) > 0).to(had.dtype) * 2 - 1)).T
+                im_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                                       gelu_out,
+                                       fp8_meta['scaling_fwd'],
+                                       tex.FP8FwdTensors.GEMM1_INPUT,
+                                       fp8_dtype_forward,
+                                       TE_DType[torch.bfloat16])
+                w_tmp = torch.ops.tex_ts.cast_from_fp8_ts(fc2_weight_fp8._data,
+                                      fp8_meta["scaling_fwd"],
+                                      tex.FP8FwdTensors.GEMM1_WEIGHT,
+                                      fp8_dtype_forward,
+                                      TE_DType[torch.bfloat16])
+                fc2_out = mx.matmul(
+                    (im_tmp.reshape(-1, HBS) @ S).reshape(im_tmp.shape),
+                    (w_tmp.reshape(-1, HBS) @ S).reshape(w_tmp.shape).T,
+                    mx_specs=mxfp4)
+
+                if use_fc2_bias:
+                    fc2_out += fc2_bias
+
+
+            elif FW_USE_MXFP4 == 2 or FW_USE_MXFP4 == 4:
+                im_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                                       gelu_out,
+                                       fp8_meta['scaling_fwd'],
+                                       tex.FP8FwdTensors.GEMM1_INPUT,
+                                       fp8_dtype_forward,
+                                       TE_DType[torch.bfloat16])
+                w_tmp = torch.ops.tex_ts.cast_from_fp8_ts(fc2_weight_fp8._data,
+                                      fp8_meta["scaling_fwd"],
+                                      tex.FP8FwdTensors.GEMM1_WEIGHT,
+                                      fp8_dtype_forward,
+                                      TE_DType[torch.bfloat16])
+                fc2_out = mx.matmul(im_tmp, w_tmp.T, mx_specs=mxfp4)
+
+                if use_fc2_bias:
+                    fc2_out += fc2_bias
+
+
+            elif FW_EMULATE_FP8 > 0:
+                with emulate_fp8():
+                    gelu_out_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                        gelu_out,
+                        fp8_meta["scaling_fwd"].scale_inv,
+                        tex.FP8FwdTensors.GEMM2_INPUT,
+                        fp8_dtype_forward,
+                        TE_DType[torch.bfloat16],
+                    )
+                    w_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                        fc2_weight_fp8._data,
+                        fp8_meta["scaling_fwd"].scale_inv,
+                        tex.FP8FwdTensors.GEMM2_WEIGHT,
+                        fp8_dtype_forward,
+                        TE_DType[torch.bfloat16],
+                    )
+                    fc2_out = gelu_out_tmp @ w_tmp.T
+                if use_fc2_bias:
+                    fc2_out += fc2_bias
+            else:
+                _ = tex.fp8_gemm(
+                    fc2_weight_fp8._data,
+                    fp8_meta["scaling_fwd"].scale_inv,
+                    tex.FP8FwdTensors.GEMM2_WEIGHT,
+                    fp8_dtype_forward,
+                    gelu_out,
+                    fp8_meta["scaling_fwd"].scale_inv,
+                    tex.FP8FwdTensors.GEMM2_INPUT,
+                    fp8_dtype_forward,
+                    out_type,
+                    get_workspace(),
+                    bias=fc2_bias,
+                    use_bias=use_fc2_bias,
+                    use_split_accumulator=_2X_ACC_FPROP,
+                    out=fc2_out,
+                    ub_algo=ub_algo,
+                    ub=ub_obj_fc2out if ub_split_rs or ub_atomic_gemm_rs else None,
+                    extra_output_tensor=rs_out if ub_split_rs or ub_atomic_gemm_rs else None,
+                    out_index=fc2_out_index,
+                    fp8_meta_tensor = fc2_meta_tensor,
+                    D_dtype = fc2_te_type,
+                )
             if not is_grad_enabled:
                 clear_tensor_data(gelu_out)
         else:
@@ -387,18 +563,39 @@ class _LayerNormMLP(torch.autograd.Function):
                 fp8_meta["scaling_fwd"].amax_history[0][tex.FP8FwdTensors.GEMM1_WEIGHT] = \
                     torch.max(-amin, amax).float()
 
-            fc1_outputs = tex.gemm(
-                fc1_weight,
-                ln_out_total,
-                activation_dtype,
-                get_workspace(),
-                bias=fc1_bias,
-                use_bias=(not bias_gelu_nvfusion) and use_fc1_bias,
-                gelu=not bias_gelu_nvfusion and (activation == 'gelu'),
-                ub_algo=tex.UbufOverlapAlgo.SPLIT_PIPELINED_AG if ub_split_ag else None,
-                ub=ub_obj_lnout if ub_split_ag else None,
-                extra_output_tensor=ln_out if ub_split_ag else None,
-            )
+            # --- MXFP4 Forward Implementation ---
+            if FW_USE_LOCAL_FP4 == 1:
+
+                if use_fc1_bias:
+                    fc1_outputs = (fp4_matmul(ln_out_total, fc1_weight, fc1_bias), None)
+                else:
+                    fc1_outputs = (fp4_matmul(ln_out_total, fc1_weight, None), None)
+
+            elif FW_USE_MXFP4 == 2:
+                out = mx.matmul(ln_out_total, fc1_weight.T, mx_specs=mxfp4)
+                # print(f"im_tmp: {inputmat_total}, {inputmat_total.requires_grad}")
+                # print(f"w_tmp: {weight}, {weight.requires_grad}")
+                # print(f"out: {out}, {out.requires_grad}")
+
+                if use_fc1_bias:
+                    fc1_outputs = (out + fc1_bias, None)
+                else:
+                    fc1_outputs = (out, None)
+
+            else:
+                fc1_outputs = tex.gemm(
+                    fc1_weight,
+                    ln_out_total,
+                    activation_dtype,
+                    get_workspace(),
+                    bias=fc1_bias,
+                    use_bias=(not bias_gelu_nvfusion) and use_fc1_bias,
+                    gelu=not bias_gelu_nvfusion and (activation == 'gelu'),
+                    ub_algo=tex.UbufOverlapAlgo.SPLIT_PIPELINED_AG if ub_split_ag else None,
+                    ub=ub_obj_lnout if ub_split_ag else None,
+                    extra_output_tensor=ln_out if ub_split_ag else None,
+                )
+
             if not is_grad_enabled:
                 clear_tensor_data(ln_out_total)
 
@@ -438,18 +635,37 @@ class _LayerNormMLP(torch.autograd.Function):
                 dim_size = list(gelu_out.size())
                 dim_size[1] = fc2_weight.size(0)
                 fc2_out = torch.empty(dim_size, dtype=activation_dtype, device=gelu_out.device)
-            _ = tex.gemm(
-                fc2_weight,
-                gelu_out,
-                activation_dtype,
-                get_workspace(),
-                bias=fc2_bias,
-                use_bias=use_fc2_bias,
-                out=fc2_out,
-                ub_algo=tex.UbufOverlapAlgo.SPLIT_PIPELINED_RS if ub_split_rs else None,
-                ub=ub_obj_fc2out if ub_split_rs else None,
-                extra_output_tensor=rs_out if ub_split_rs else None,
-            )
+
+
+            if FW_USE_LOCAL_FP4 == 1:
+
+                if use_fc2_bias:
+                    fc2_out = fp4_utils.matmul(gelu_out, fc2_weight, fc2_bias)
+                else:
+                    fc2_out = fp4_utils.matmul(gelu_out, fc2_weight, None)
+
+            elif FW_USE_MXFP4 == 2:
+                fc2_out = mx.matmul(gelu_out, fc2_weight.T, mx_specs=mxfp4)
+                # print(f"im_tmp: {inputmat_total}, {inputmat_total.requires_grad}")
+                # print(f"w_tmp: {weight}, {weight.requires_grad}")
+                # print(f"out: {out}, {out.requires_grad}")
+
+                if use_fc2_bias:
+                    fc2_out += fc2_bias
+            else:
+                _ = tex.gemm(
+                        fc2_weight,
+                        gelu_out,
+                        activation_dtype,
+                        get_workspace(),
+                        bias=fc2_bias,
+                        use_bias=use_fc2_bias,
+                        out=fc2_out,
+                        ub_algo=tex.UbufOverlapAlgo.SPLIT_PIPELINED_RS if ub_split_rs else None,
+                        ub=ub_obj_fc2out if ub_split_rs else None,
+                        extra_output_tensor=rs_out if ub_split_rs else None,
+                )
+
             if not is_grad_enabled:
                 clear_tensor_data(gelu_out)
 
@@ -491,6 +707,7 @@ class _LayerNormMLP(torch.autograd.Function):
                 fc2_weight_t_fp8,
                 fc1_bias,
                 fp8_meta["scaling_fwd"].scale_inv.clone() if fp8 else None,
+                had,
             )
             ctx.activation_dtype = activation_dtype
             ctx.activation = activation
@@ -563,6 +780,7 @@ class _LayerNormMLP(torch.autograd.Function):
                 fc2_weight_t_fp8,
                 fc1_bias,
                 fwd_scale_inverses,
+                had,
             ) = ctx.saved_tensors
 
             if ctx.cpu_offloading and ctx.fuse_wgrad_accumulation:
@@ -648,21 +866,54 @@ class _LayerNormMLP(torch.autograd.Function):
                 ub_algo = tex.UbufOverlapAlgo.SPLIT_PIPELINED_AG if ctx.ub_split_ag else None
                 ub_algo = tex.UbufOverlapAlgo.ATOMIC_GEMM_AG if ctx.ub_atomic_gemm_ag else ub_algo
                 # FC2 DGRAD; Unconditional
-                fc2_dgrad, _ = tex.fp8_gemm(
-                    fc2_weight_t_fp8._data,
-                    fwd_scale_inverses,
-                    tex.FP8FwdTensors.GEMM2_WEIGHT,
-                    fp8_dtype_forward,
-                    grad_output_c,
-                    ctx.fp8_meta["scaling_bwd"].scale_inv,
-                    tex.FP8BwdTensors.GRAD_OUTPUT1,
-                    fp8_dtype_backward,
-                    ctx.activation_dtype,
-                    get_workspace(),
-                    use_split_accumulator=_2X_ACC_DGRAD,
-                    ub_algo=ub_algo,
-                    ub=ctx.ub_obj_gradout if ub_overlap_ag else None,
-                )
+                if BW_USE_MXFP4 == 1 or BW_USE_MXFP4 == 3:
+                    fc2_wt_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                        fc2_weight_t_fp8._data,
+                        fwd_scale_inverses,
+                        tex.FP8FwdTensors.GEMM2_WEIGHT,
+                        fp8_dtype_forward,
+                        TE_DType[had.dtype])
+                    go_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                        grad_output_c,
+                        ctx.fp8_meta["scaling_bwd"].scale_inv,
+                        tex.FP8BwdTensors.GRAD_OUTPUT1,
+                        fp8_dtype_backward,
+                        TE_DType[had.dtype])
+                    S = (had.T * ((torch.randn(HBS, device=had.device) > 0).to(had.dtype) * 2 - 1)).T
+                    fc2_dgrad = mx.matmul(
+                        (go_tmp.reshape(-1, HBS) @ S).reshape(go_tmp.shape),
+                        (fc2_wt_tmp.reshape(-1, HBS) @ S).reshape(fc2_wt_tmp.shape).T,
+                        mx_specs=mxfp4)
+                elif BW_USE_MXFP4 == 2 or BW_USE_MXFP4 == 4:
+                    fc2_wt_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                        fc2_weight_t_fp8._data,
+                        fwd_scale_inverses,
+                        tex.FP8FwdTensors.GEMM2_WEIGHT,
+                        fp8_dtype_forward,
+                        TE_DType[had.dtype])
+                    go_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                        grad_output_c,
+                        ctx.fp8_meta["scaling_bwd"].scale_inv,
+                        tex.FP8BwdTensors.GRAD_OUTPUT1,
+                        fp8_dtype_backward,
+                        TE_DType[had.dtype])
+                    dgrad = mx.matmul(go_tmp, fc2_wt_tmp.T, mx_specs=mxfp4)
+                else:
+                    fc2_dgrad, _ = tex.fp8_gemm(
+                        fc2_weight_t_fp8._data,
+                        fwd_scale_inverses,
+                        tex.FP8FwdTensors.GEMM2_WEIGHT,
+                        fp8_dtype_forward,
+                        grad_output_c,
+                        ctx.fp8_meta["scaling_bwd"].scale_inv,
+                        tex.FP8BwdTensors.GRAD_OUTPUT1,
+                        fp8_dtype_backward,
+                        ctx.activation_dtype,
+                        get_workspace(),
+                        use_split_accumulator=_2X_ACC_DGRAD,
+                        ub_algo=ub_algo,
+                        ub=ctx.ub_obj_gradout if ub_overlap_ag else None,
+                    )
                 if ub_overlap_ag:
                     grad_output_t = tex.fp8_transpose(grad_output_c, fp8_dtype_backward)
                 clear_tensor_data(grad_output_c)
@@ -672,23 +923,56 @@ class _LayerNormMLP(torch.autograd.Function):
                     if fc2_weight.requires_grad:
                         gelu_out_t = tex.fp8_transpose(gelu_out, fp8_dtype_forward)
                         clear_tensor_data(gelu_out)
-                        fc2_wgrad, _ = tex.fp8_gemm(
-                            gelu_out_t,
-                            fwd_scale_inverses,
-                            tex.FP8FwdTensors.GEMM2_INPUT,
-                            fp8_dtype_forward,
-                            grad_output_t,
-                            ctx.fp8_meta["scaling_bwd"].scale_inv,
-                            tex.FP8BwdTensors.GRAD_OUTPUT1,
-                            fp8_dtype_backward,
-                            ctx.activation_dtype,
-                            get_workspace(),
-                            accumulate=accumulate_wgrad_into_param_main_grad,
-                            out=fc2_weight.main_grad
-                            if ctx.fuse_wgrad_accumulation
-                            else None,
-                            use_split_accumulator=_2X_ACC_WGRAD,
-                        )
+                        if BW_USE_MXFP4 == 1 or BW_USE_MXFP4 == 3:
+                            glot_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                                gelu_out_t,
+                                fwd_scale_inverses,
+                                tex.FP8FwdTensors.GEMM2_INPUT,
+                                fp8_dtype_forward,
+                                TE_DType[had.dtype])
+                            got_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                                grad_output_t,
+                                ctx.fp8_meta["scaling_bwd"].scale_inv,
+                                tex.FP8BwdTensors.GRAD_OUTPUT1,
+                                fp8_dtype_backward,
+                                TE_DType[had.dtype])
+                            S = (had.T * ((torch.randn(HBS, device=had.device) > 0).to(had.dtype) * 2 - 1)).T
+                            fc2_wgrad = mx.matmul(
+                                (got_tmp.reshape(-1, HBS) @ S).reshape(got_tmp.shape),
+                                (glot_tmp.reshape(-1, HBS) @ S).reshape(glot_tmp.shape).T,
+                                mx_specs=mxfp4)
+                        elif BW_USE_MXFP4 == 2 or BW_USE_MXFP4 == 4:
+                            glot_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                                gelu_out_t,
+                                fwd_scale_inverses,
+                                tex.FP8FwdTensors.GEMM2_INPUT,
+                                fp8_dtype_forward,
+                                TE_DType[had.dtype])
+                            got_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                                grad_output_t,
+                                ctx.fp8_meta["scaling_bwd"].scale_inv,
+                                tex.FP8BwdTensors.GRAD_OUTPUT1,
+                                fp8_dtype_backward,
+                                TE_DType[had.dtype])
+                            fc2_wgrad = mx.matmul(got_tmp, glot_tmp.T, mx_specs=mxfp4)
+                        else:
+                            fc2_wgrad, _ = tex.fp8_gemm(
+                                gelu_out_t,
+                                fwd_scale_inverses,
+                                tex.FP8FwdTensors.GEMM2_INPUT,
+                                fp8_dtype_forward,
+                                grad_output_t,
+                                ctx.fp8_meta["scaling_bwd"].scale_inv,
+                                tex.FP8BwdTensors.GRAD_OUTPUT1,
+                                fp8_dtype_backward,
+                                ctx.activation_dtype,
+                                get_workspace(),
+                                accumulate=accumulate_wgrad_into_param_main_grad,
+                                out=fc2_weight.main_grad
+                                if ctx.fuse_wgrad_accumulation
+                                else None,
+                                use_split_accumulator=_2X_ACC_WGRAD,
+                            )
                         clear_tensor_data(gelu_out_t, grad_output_t)
 
                     if ctx.activation == 'gelu':
@@ -770,26 +1054,59 @@ class _LayerNormMLP(torch.autograd.Function):
                     fc1_dgrad = torch.empty(
                         fc1_dgrad_size, dtype=ctx.activation_dtype, device=fc1_weight.device
                     )
-                # FC1 DGRAD: Unconditional
-                _ = tex.fp8_gemm(
-                    fc1_weight_t_fp8._data,
-                    fwd_scale_inverses,
-                    tex.FP8FwdTensors.GEMM1_WEIGHT,
-                    fp8_dtype_forward,
-                    dgelu,
-                    ctx.fp8_meta["scaling_bwd"].scale_inv,
-                    tex.FP8BwdTensors.GRAD_OUTPUT2,
-                    fp8_dtype_backward,
-                    out_type,
-                    get_workspace(),
-                    out=fc1_dgrad,
-                    use_split_accumulator=_2X_ACC_DGRAD,
-                    ub_algo=tex.UbufOverlapAlgo.BULK_OVERLAP_AG if ctx.ub_bulk_dgrad else None,
-                    ub=ub_obj_lnout if ctx.ub_bulk_dgrad else None,
-                    out_index=out_index,
-                    fp8_meta_tensor = meta_tensor,
-                    D_dtype = out_te_type,
-                )
+                if BW_USE_MXFP4 == 1 or BW_USE_MXFP4 == 3:
+                    fc1_wt_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                        fc1_weight_t_fp8._data,
+                        fwd_scale_inverses,
+                        tex.FP8FwdTensors.GEMM1_WEIGHT,
+                        fp8_dtype_forward,
+                        TE_DType[had.dtype])
+                    dgelu_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                        dgelu,
+                        ctx.fp8_meta["scaling_bwd"].scale_inv,
+                        tex.FP8BwdTensors.GRAD_OUTPUT2,
+                        fp8_dtype_backward,
+                        TE_DType[had.dtype])
+                    S = (had.T * ((torch.randn(HBS, device=had.device) > 0).to(had.dtype) * 2 - 1)).T
+                    fc1_dgrad = mx.matmul(
+                        (dgelu_tmp.reshape(-1, HBS) @ S).reshape(dgelu_tmp.shape),
+                        (fc1_wt_tmp.reshape(-1, HBS) @ S).reshape(fc1_wt_tmp.shape).T,
+                        mx_specs=mxfp4)
+                elif BW_USE_MXFP4 == 2 or BW_USE_MXFP4 == 4:
+                    fc1_wt_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                        fc1_weight_t_fp8._data,
+                        fwd_scale_inverses,
+                        tex.FP8FwdTensors.GEMM1_WEIGHT,
+                        fp8_dtype_forward,
+                        TE_DType[had.dtype])
+                    dgelu_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                        dgelu,
+                        ctx.fp8_meta["scaling_bwd"].scale_inv,
+                        tex.FP8BwdTensors.GRAD_OUTPUT2,
+                        fp8_dtype_backward,
+                        TE_DType[had.dtype])
+                    fc1_dgrad = mx.matmul(dgelu_tmp, fc1_wt_tmp.T, mx_specs=mxfp4)
+                else:
+                    # FC1 DGRAD: Unconditional
+                    _ = tex.fp8_gemm(
+                        fc1_weight_t_fp8._data,
+                        fwd_scale_inverses,
+                        tex.FP8FwdTensors.GEMM1_WEIGHT,
+                        fp8_dtype_forward,
+                        dgelu,
+                        ctx.fp8_meta["scaling_bwd"].scale_inv,
+                        tex.FP8BwdTensors.GRAD_OUTPUT2,
+                        fp8_dtype_backward,
+                        out_type,
+                        get_workspace(),
+                        out=fc1_dgrad,
+                        use_split_accumulator=_2X_ACC_DGRAD,
+                        ub_algo=tex.UbufOverlapAlgo.BULK_OVERLAP_AG if ctx.ub_bulk_dgrad else None,
+                        ub=ub_obj_lnout if ctx.ub_bulk_dgrad else None,
+                        out_index=out_index,
+                        fp8_meta_tensor = meta_tensor,
+                        D_dtype = out_te_type,
+                    )
             else:
                 # FC2 DGRAD; Unconditional
                 fc2_dgrad, _, _ = tex.gemm(
@@ -889,27 +1206,61 @@ class _LayerNormMLP(torch.autograd.Function):
                             fc1_dgrad = ub_obj_dgrad.get_ubuf_output(0)
                     if not ctx.fp8_meta["recipe"].override_linear_precision.wgrad:
                         ln_out_total_t = tex.fp8_transpose(ln_out_total, fp8_dtype_forward)
-                        fc1_wgrad, _ = tex.fp8_gemm(
-                            ln_out_total_t,
-                            fwd_scale_inverses,
-                            tex.FP8FwdTensors.GEMM1_INPUT,
-                            fp8_dtype_forward,
-                            dgelu_t,
-                            ctx.fp8_meta["scaling_bwd"].scale_inv,
-                            tex.FP8BwdTensors.GRAD_OUTPUT2,
-                            fp8_dtype_backward,
-                            ctx.activation_dtype,
-                            get_workspace(),
-                            accumulate=accumulate_wgrad_into_param_main_grad,
-                            out=fc1_weight.main_grad
-                            if ctx.fuse_wgrad_accumulation
-                            else None,
-                            use_split_accumulator=_2X_ACC_WGRAD,
-                            ub_algo=tex.UbufOverlapAlgo.BULK_OVERLAP_RS
-                            if ctx.ub_bulk_wgrad else None,
-                            ub=ub_obj_dgrad if ctx.ub_bulk_wgrad else None,
-                            extra_output_tensor=extra_output_tensor,
-                        )
+
+                        if BW_USE_MXFP4 == 1 or BW_USE_MXFP4 == 3:
+                            lnot_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                                ln_out_total_t,
+                                fwd_scale_inverses,
+                                tex.FP8FwdTensors.GEMM1_INPUT,
+                                fp8_dtype_forward,
+                                TE_DType[had.dtype])
+                            dgelut_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                                dgelu_t,
+                                ctx.fp8_meta["scaling_bwd"].scale_inv,
+                                tex.FP8BwdTensors.GRAD_OUTPUT2,
+                                fp8_dtype_backward,
+                                TE_DType[had.dtype])
+                            S = (had.T * ((torch.randn(HBS, device=had.device) > 0).to(had.dtype) * 2 - 1)).T
+                            fc1_wgrad = mx.matmul(
+                                (dgelut_tmp.reshape(-1, HBS) @ S).reshape(dgelut_tmp.shape),
+                                (lnot_tmp.reshape(-1, HBS) @ S).reshape(lnot_tmp.shape).T,
+                                mx_specs=mxfp4)
+                        elif BW_USE_MXFP4 == 2 or BW_USE_MXFP4 == 4:
+                            lnot_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                                ln_out_total_t,
+                                fwd_scale_inverses,
+                                tex.FP8FwdTensors.GEMM1_INPUT,
+                                fp8_dtype_forward,
+                                TE_DType[had.dtype])
+                            dgelut_tmp = torch.ops.tex_ts.cast_from_fp8_ts(
+                                dgelu_t,
+                                ctx.fp8_meta["scaling_bwd"].scale_inv,
+                                tex.FP8BwdTensors.GRAD_OUTPUT2,
+                                fp8_dtype_backward,
+                                TE_DType[had.dtype])
+                            fc1_wgrad = mx.matmul(dgelut_tmp, lnot_tmp.T, mx_specs=mxfp4)
+                        else:
+                            fc1_wgrad, _ = tex.fp8_gemm(
+                                ln_out_total_t,
+                                fwd_scale_inverses,
+                                tex.FP8FwdTensors.GEMM1_INPUT,
+                                fp8_dtype_forward,
+                                dgelu_t,
+                                ctx.fp8_meta["scaling_bwd"].scale_inv,
+                                tex.FP8BwdTensors.GRAD_OUTPUT2,
+                                fp8_dtype_backward,
+                                ctx.activation_dtype,
+                                get_workspace(),
+                                accumulate=accumulate_wgrad_into_param_main_grad,
+                                out=fc1_weight.main_grad
+                                if ctx.fuse_wgrad_accumulation
+                                else None,
+                                use_split_accumulator=_2X_ACC_WGRAD,
+                                ub_algo=tex.UbufOverlapAlgo.BULK_OVERLAP_RS
+                                if ctx.ub_bulk_wgrad else None,
+                                ub=ub_obj_dgrad if ctx.ub_bulk_wgrad else None,
+                                extra_output_tensor=extra_output_tensor,
+                            )
                         clear_tensor_data(ln_out_total_t, dgelu_t)
                     else:
                         ln_out_total_c = torch.ops.tex_ts.cast_from_fp8_ts(
@@ -1041,6 +1392,7 @@ class _LayerNormMLP(torch.autograd.Function):
             None,
             None,
             fc2_bias_grad if ctx.use_fc2_bias else None,
+            None,
             None,
             None,
             None,
@@ -1346,6 +1698,9 @@ class LayerNormMLP(TransformerEngineBaseModule):
         self.fwd_ln_sm_margin = int(os.getenv("NVTE_FWD_LAYERNORM_SM_MARGIN", "0"))
         self.bwd_ln_sm_margin = int(os.getenv("NVTE_BWD_LAYERNORM_SM_MARGIN", "0"))
 
+        self.register_buffer('had',
+                             torch.FloatTensor(hadamard(HBS) / (HBS ** 0.5)))
+        
     def reset_layer_norm_parameters(self) -> None:
         """Init LN params"""
         warnings.warn(
@@ -1495,6 +1850,7 @@ class LayerNormMLP(TransformerEngineBaseModule):
                 self.ub_split_ag,
                 self.ub_atomic_gemm_ag,
                 self.gemm_gelu_fusion,
+                self.had
             )
             out = fwd_fn(*args)
 
