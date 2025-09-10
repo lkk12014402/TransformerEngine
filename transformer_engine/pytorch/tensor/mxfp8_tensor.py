@@ -18,6 +18,8 @@ from ..utils import devices_match, round_up_to_nearest_multiple
 from ._internal.mxfp8_tensor_base import MXFP8TensorBase, _FromMXFP8Func
 from .quantized_tensor import QuantizedTensor, Quantizer, _IdentityFunc
 
+from .fp4_impl import quantize_mxfp4, dequantize_mxfp4
+
 aten = torch.ops.aten
 
 
@@ -42,6 +44,7 @@ class MXFP8Quantizer(Quantizer):
         super().__init__(rowwise=rowwise, columnwise=columnwise)
         self.dtype = fp8_dtype
 
+    """
     def update_quantized(
         self,
         src: torch.Tensor,
@@ -65,6 +68,7 @@ class MXFP8Quantizer(Quantizer):
         dst._fp8_dtype = self.dtype
 
         return dst
+    """
 
     def is_quantizable(self, inp: torch.Tensor) -> bool:
         """Returns whether or not given inp can be quantized"""
@@ -135,6 +139,171 @@ class MXFP8Quantizer(Quantizer):
         # TODO(ksivamani): No calibration needed for mxfp8?
         pass
 
+    def _quantize_impl(
+        self,
+        src: torch.Tensor,
+        dst: "MXFP8Tensor",
+        *,
+        noop_flag: Optional[torch.Tensor] = None,
+    ):
+        if noop_flag is not None and bool(noop_flag.item()):
+            return dst
+
+        # 转为 float32 计算，减少精度损失
+        x = src
+        if x.dtype != torch.float32:
+            x = x.to(torch.float32)
+
+        # 逻辑上把所有前置维度合并
+        original_shape = x.shape
+        M = math.prod(original_shape[:-1])
+        K = original_shape[-1]
+        x_2d = x.reshape(M, K)
+
+        # print("dst._rowwise_data: ", dst._rowwise_data)
+        # print("dst._columnwise_data: ", dst._columnwise_data)
+
+        # 分别量化
+        if dst._rowwise_data is not None:
+            self._quantize_rowwise(x_2d, dst)
+
+        if dst._columnwise_data is not None:
+            self._quantize_columnwise(x_2d, dst)
+
+        return dst
+
+
+    def _quantize_rowwise(self, x_2d: torch.Tensor, dst: "MXFP8Tensor"):
+        """
+        Rowwise：对 (M,K) 每行沿 K 分 block 量化:
+            q_row shape = (M,K)
+            scale_row shape = (M, K//block)
+        """
+        block = MXFP8_BLOCK_SCALING_SIZE
+        M, K = x_2d.shape
+        assert K % block == 0
+        # 调用你已有的 quantize_mxfp4，它内部将 (M,K) → view(-1, block)
+        # print("x_2d: ", x_2d)
+        q_u8, scale = quantize_mxfp4(x_2d, block_size=block)  # q_u8:(M,K); scale:(M, K//block)
+        # print("q_u8: ", q_u8)
+        # print("dequant q_u8: ", dequantize_mxfp4(q_u8, scale))
+        # 拷贝到目标 buffer（注意 padding）
+        assert dst._rowwise_data is not None
+        assert dst._rowwise_scale_inv is not None
+        dst._rowwise_data.copy_(q_u8.view_as(dst._rowwise_data))
+        scale_buf = dst._rowwise_scale_inv
+        scale_buf.zero_()
+        scale_buf[:M, : K // block].copy_(scale)
+
+    def _quantize_columnwise(self, x_2d: torch.Tensor, dst: "MXFP8Tensor"):
+        """
+        Columnwise：把原矩阵转置为 (K,M)，沿最后一维 (M) 分 block 量化。
+          令 x_t = x_2d^T shape (K,M)
+          量化得到：
+              q_t:(K,M), scale_t:(K, M//block)
+          存储:
+              columnwise_data = q_t^T  (形状 (M,K))
+              columnwise_scale_inv = scale_t^T  形状 (M//block, K)
+        """
+        block = MXFP8_BLOCK_SCALING_SIZE
+        M, K = x_2d.shape
+        assert M % block == 0, (
+            f"For columnwise quantization, M={M} must be divisible by block={block}. "
+            "如果想支持不能整除，需要在 allocate 及 quant 函数里处理 padding / mask。"
+        )
+
+        x_t = x_2d.transpose(0, 1).contiguous()  # (K,M)
+        q_t, scale_t = quantize_mxfp4(x_t, block_size=block)  # q_t:(K,M), scale_t:(K, M//block)
+
+        # 写入 buffers
+        assert dst._columnwise_data is not None
+        assert dst._columnwise_scale_inv is not None
+
+        # 数据：转置回来 (M,K)
+        dst._columnwise_data.copy_(q_t.transpose(0, 1).contiguous().view_as(dst._columnwise_data))
+
+        # scale：转置 (M//block, K) 存
+        col_scale_buf = dst._columnwise_scale_inv
+        col_scale_buf.zero_()
+        col_scale_buf[: M // block, : K].copy_(scale_t.transpose(0, 1).contiguous())
+
+
+    def _do_block_quant(
+        self,
+        x_2d: torch.Tensor,
+        out_uint8: torch.Tensor,
+        scale_inv_buf: torch.Tensor,
+        *,
+        block: int,
+        along_last: bool,
+    ):
+        """
+        x_2d: (M, K)
+        out_uint8: shape same as x_2d (最终 reshape 回原状)
+        scale_inv_buf: [M_pad, K_pad/block]  (rowwise 情况)
+        """
+        M, K = x_2d.shape
+        assert K % block == 0
+        x_view = x_2d.view(M, K // block, block)
+        max_abs = x_view.abs().amax(dim=-1)  # (M, K//block)
+        scale = max_abs / float(self.fp4_range)
+        scale = torch.where(scale > 0, scale, torch.full_like(scale, 1.0))  # 避免全零
+        scale_inv = 1.0 / (scale + self.eps)
+
+        # 量化
+        q = torch.round(x_view * scale_inv.unsqueeze(-1))
+        q.clamp_(-self.fp4_range, self.fp4_range)
+
+        # 存储：uint8 的低 4 bit
+        q_int = q.to(torch.int32)
+        q_u8 = (q_int & 0x0F).to(torch.uint8)
+        # 展平 -> (M, K)
+        q_u8 = q_u8.view(M, K)
+        out_uint8.copy_(q_u8.view_as(out_uint8))
+
+        # scale_inv 存储（与 mxfp8 不同：这里直接存 float32，后续 dequant 用）
+        m_pad, n_pad = scale_inv_buf.shape
+        scale_inv_buf.zero_()
+        scale_inv_buf[: scale_inv.shape[0], : scale_inv.shape[1]].copy_(scale_inv)
+
+    def update_quantized(
+        self,
+        src: torch.Tensor,
+        dst: QuantizedTensor,
+        *,
+        noop_flag: Optional[torch.Tensor] = None,
+    ) -> QuantizedTensor:
+        assert isinstance(dst, MXFP8Tensor)
+        if not devices_match(src.device, dst.device):
+            src = src.to(dst.device)
+        if not src.is_contiguous():
+            src = src.contiguous()
+        self._quantize_impl(src, dst, noop_flag=noop_flag)
+        return dst
+
+    def quantize(self, src: torch.Tensor, *, noop_flag: Optional[torch.Tensor] = None, dtype: Optional[torch.dtype] = None,) -> "MXFP8Tensor":
+        if not self.is_quantizable(src):
+            raise RuntimeError(f"Input shape {src.shape} not quantizable by MXFP8 constraints.")
+        dst = self.make_empty(src.shape, dtype=src.dtype, device=src.device, requires_grad=src.requires_grad)
+        return self.update_quantized(src, dst, noop_flag=noop_flag)
+
+    '''
+    def quantize(
+        self,
+        tensor: torch.Tensor,
+        *,
+        out: Optional[QuantizedTensor] = None,
+        dtype: Optional[torch.dtype] = None,  # pylint: disable=unused-argument # used by override
+    ) -> QuantizedTensor:
+        """Quantize tensor"""
+        if out is not None:
+            return self.update_quantized(tensor, out)
+        if (not self.internal) and torch.is_grad_enabled():
+            return _QuantizeFunc.apply(tensor, self)
+        return _QuantizeFunc.forward(None, tensor, self)
+    '''
+
+
 
 class MXFP8Tensor(MXFP8TensorBase, QuantizedTensor):
     """Experimental tensor class with FP8 data
@@ -164,20 +333,90 @@ class MXFP8Tensor(MXFP8TensorBase, QuantizedTensor):
     def __repr__(self, *, tensor_contents=None):
         return f"MXFP8Tensor(fp8_dtype={self._fp8_dtype}, data={self.dequantize(dtype=self.dtype)})"
 
-    def dequantize(self, *, dtype: Optional[torch.dtype] = None) -> torch.Tensor:
-        """
-        Construct plain PyTorch tensor from MXFP8Tensor
+    # -------------- 解量化内部工具 -------------- #
+    def _slice_rowwise_scale(self) -> torch.Tensor:
+        block = MXFP8_BLOCK_SCALING_SIZE
+        M = math.prod(self.shape[:-1])
+        K = self.shape[-1]
+        return self._rowwise_scale_inv[:M, : K // block]
 
-        By default the resulting tensor's dtype is the
-        MXFP8Tensor's nominal dtype.
+    def _slice_columnwise_scale(self) -> torch.Tensor:
+        block = MXFP8_BLOCK_SCALING_SIZE
+        M = math.prod(self.shape[:-1])
+        K = self.shape[-1]
+        return self._columnwise_scale_inv[: M // block, :K]
+
+    def _dequantize_rowwise(self, dtype: torch.dtype) -> torch.Tensor:
+        if self._rowwise_data is None or self._rowwise_scale_inv is None:
+            raise RuntimeError("Rowwise data/scale_inv not present.")
+        data_u8 = self._rowwise_data
+        scale_inv = self._slice_rowwise_scale()
+        return dequantize_mxfp4(data_u8, scale_inv, block_size=MXFP8_BLOCK_SCALING_SIZE, dtype=dtype)
+
+    def _dequantize_columnwise(self, dtype: torch.dtype) -> torch.Tensor:
         """
-        # Convert PyTorch dtype to TE dtype
+        与量化时对转置矩阵操作对偶：
+          stored q_col = q_t^T
+          stored scale_col = scale_t^T
+        恢复:
+          q_t = q_col^T
+          scale_t = scale_col^T
+          x_t_fp = dequantize_mxfp4(q_t, scale_t)
+          x_fp = x_t_fp^T
+        """
+        if self._columnwise_data is None or self._columnwise_scale_inv is None:
+            raise RuntimeError("Columnwise data/scale_inv not present.")
+        block = MXFP8_BLOCK_SCALING_SIZE
+        M = math.prod(self.shape[:-1])
+        K = self.shape[-1]
+
+        q_col = self._columnwise_data.view(M, K)
+        q_t = q_col.transpose(0, 1).contiguous()  # (K,M)
+
+        scale_col = self._slice_columnwise_scale()          # (M//block, K)
+        scale_t = scale_col.transpose(0, 1).contiguous()    # (K, M//block)
+
+        x_t_fp = dequantize_mxfp4(q_t, scale_t, block_size=block, dtype=dtype)
+        x_fp = x_t_fp.transpose(0, 1).contiguous().view(*self.shape)
+        return x_fp
+
+    # -------------- Public API -------------- #
+    def dequantize(
+        self,
+        *,
+        dtype: Optional[torch.dtype] = None,
+        prefer: str = "auto",   # "auto" | "rowwise" | "columnwise"
+    ) -> torch.Tensor:
         if dtype is None:
             dtype = self.dtype
+        if prefer not in ("auto", "rowwise", "columnwise"):
+            raise ValueError(f"Invalid prefer={prefer}")
 
-        if torch.is_grad_enabled():
-            return _FromMXFP8Func.apply(self, dtype)
-        return _FromMXFP8Func.forward(None, self, dtype)
+        if prefer == "rowwise":
+            return self._dequantize_rowwise(dtype)
+        if prefer == "columnwise":
+            return self._dequantize_columnwise(dtype)
+
+        # auto
+        if self._rowwise_data is not None and self._rowwise_scale_inv is not None:
+            return self._dequantize_rowwise(dtype)
+        if self._columnwise_data is not None and self._columnwise_scale_inv is not None:
+            return self._dequantize_columnwise(dtype)
+        raise RuntimeError("No quantized data available (both rowwise and columnwise missing).")
+
+
+
+    def quantize_(
+        self,
+        tensor: torch.Tensor,
+        *,
+        noop_flag: Optional[torch.Tensor] = None,
+    ) -> "MXFP8Tensor":
+        if isinstance(tensor, QuantizedTensor):
+            return self.quantize_(tensor.dequantize())
+        self._get_quantizer().update_quantized(tensor, self, noop_flag=noop_flag)
+        return self
+
 
     def _get_quantizer(self) -> Quantizer:
         """Get builder for quantized tensor
@@ -191,26 +430,6 @@ class MXFP8Tensor(MXFP8TensorBase, QuantizedTensor):
             fp8_dtype=self._fp8_dtype,
         )
 
-    def quantize_(
-        self,
-        tensor: torch.Tensor,
-        *,
-        noop_flag: Optional[torch.Tensor] = None,
-    ) -> MXFP8Tensor:
-        """Update FP8 data
-
-        Parameters
-        ----------
-        tensor: torch.Tensor
-            Tensor to copy from
-        noop_flag: torch.Tensor, optional
-            float32 flag indicating whether to avoid performing update
-
-        """
-        if isinstance(tensor, QuantizedTensor):
-            return self.quantize_(tensor.dequantize())
-        self._get_quantizer().update_quantized(tensor, self, noop_flag=noop_flag)
-        return self
 
     def detach(self) -> MXFP8Tensor:
         # pylint: disable=missing-function-docstring
@@ -609,3 +828,4 @@ class _ReshapeFunc(torch.autograd.Function):
             )
             return dgrad, None
         return grad.view(ctx.shape), None
+

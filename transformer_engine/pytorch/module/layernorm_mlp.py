@@ -263,6 +263,9 @@ class _LayerNormMLP(torch.autograd.Function):
                 columnwise_usage = False
             fc1_input_quantizer.set_usage(rowwise=True, columnwise=columnwise_usage)
 
+        # for fake/emulation, need this even if occupy more memory
+        with_quantized_norm = False
+
         # Apply normalization
         ln_out, mu, rsigma = apply_normalization(
             inputmat,

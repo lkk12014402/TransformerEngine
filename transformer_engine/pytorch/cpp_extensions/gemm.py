@@ -76,6 +76,11 @@ def general_gemm(
         A = A.get_tensor(not transa)
         B = B.get_tensor(transb)
 
+    # for fake emulation
+    if isinstance(A, MXFP8Tensor):
+        A = A.dequantize()
+        B = B.dequantize()
+
     # Use bfloat16 as default bias_dtype
     bias_dtype = TE_DType[torch.bfloat16 if bias is None else bias.dtype]
 

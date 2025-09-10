@@ -194,6 +194,9 @@ class _LayerNormLinear(torch.autograd.Function):
             and not force_hp_blockwise_ln_out_gather
         )
 
+        # for fake/emulation, need this even if occupy more memory
+        with_quantized_norm = False
+
         # Apply normalization
         nvtx_range_push(f"{nvtx_label}.norm")
         ln_out, mu, rsigma = apply_normalization(
