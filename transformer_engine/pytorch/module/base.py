@@ -42,7 +42,7 @@ from ..tensor.mxfp8_tensor import MXFP8Quantizer
 from ..tensor.float8_blockwise_tensor import Float8BlockQuantizer
 from ..tensor._internal.float8_tensor_base import Float8TensorBase
 from ..tensor._internal.mxfp8_tensor_base import MXFP8TensorBase
-from ..utils import torch_get_autocast_gpu_dtype
+from ..utils import is_non_tn_fp8_gemm_supported, torch_get_autocast_gpu_dtype
 from ..tensor._internal.float8_blockwise_tensor_base import Float8BlockwiseQTensorBase
 from ...common.recipe import DelayedScaling, Recipe
 from ...debug.pytorch.debug_state import TEDebugState
@@ -741,6 +741,9 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
     def reset_fp8_meta_tensors(self, fp8_meta_tensors=None) -> None:
         """Reset scales and amaxes."""
 
+        print("=*="*20)
+        print("reset_fp8_meta_tensors....................................................")
+
         def reset(key):
             if key in self.fp8_meta:
                 if fp8_meta_tensors is None:
@@ -791,6 +794,12 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         # Store FP8 state if needed
         state = None
         fp8_checkpoint = self.fp8_meta["fp8_checkpoint"] or self.fp8 or self.fp8_calibration
+
+        print("=="*20)
+        print("fp8_checkpoint: ", fp8_checkpoint)
+        print(self.fp8_meta)
+
+
         if not fp8_checkpoint:
             return torch.empty(0, dtype=torch.uint8)
 
@@ -802,6 +811,9 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
             state["amax_history_fwd"] = to_cpu(self.fp8_meta["scaling_fwd"].amax_history)
             state["scale_bwd"] = to_cpu(self.fp8_meta["scaling_bwd"].scale)
             state["amax_history_bwd"] = to_cpu(self.fp8_meta["scaling_bwd"].amax_history)
+        else:
+            state["scale_fwd"] = to_cpu(self.fp8_meta["scaling_fwd"])
+            print(state["scale_fwd"].shape)
 
         # Store other pickelable values
         extra = {}
@@ -812,6 +824,8 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
                 extra[k] = v
         state["extra_fp8_variables"] = extra
 
+        print(state)
+        print(self.fp8_meta)
         # Serialize state into byte tensor
         torch.cuda.synchronize()
         state_serialized = bytearray(pickle.dumps(state))
@@ -820,6 +834,9 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
 
     def set_extra_state(self, state: torch.Tensor) -> None:
         """Load previous state."""
+
+        print("=*="*20)
+        print("set_extra_state....................................................")
 
         # Maintain backwards compatibility with older checkpoints.
         if state is None:
@@ -841,6 +858,8 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
 
         if state is None:
             return
+
+        print(state)
 
         # TE 1.x checkpoint compatibility: add DelayedScaling recipe if missing
         if "recipe" not in state:
@@ -874,6 +893,10 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
             copy_tensor(state["amax_history_fwd"], self.fp8_meta["scaling_fwd"].amax_history)
             copy_tensor(state["scale_bwd"], self.fp8_meta["scaling_bwd"].scale)
             copy_tensor(state["amax_history_bwd"], self.fp8_meta["scaling_bwd"].amax_history)
+
+        else:
+            # copy_tensor(state["scale_fwd"], self.fp8_meta["scaling_fwd"].sca)
+            self.fp8_meta["scaling_fwd"] = state["scale_fwd"].clone()
         torch.cuda.synchronize()
 
     def set_activation_dtype(self, inp: torch.Tensor) -> None:
@@ -989,6 +1012,7 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         to setup the forward aggregated amax reduction for every module
         just in case. The autocast exit will pick up the most recent one.
         """
+        self.forwarded_at_least_once = True
         # Activation recomputation is used and this is the second forward phase.
         if self.fp8 and in_fp8_activation_recompute_phase():
             FP8GlobalStateManager.get_old_fp8_meta_tensors_for_recompute(self.fp8_meta)
@@ -1292,21 +1316,29 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
 
         # Try getting workspace from cache
         out = None
-
         if cache_name is not None:
             out = self._fp8_workspaces.get(cache_name, None)
-            if quantizer is not None and isinstance(out, MXFP8TensorBase):
-                if quantizer.rowwise_usage and out._rowwise_data is None:
-                    out = None
-                    del self._fp8_workspaces[cache_name]
-                elif quantizer.columnwise_usage and out._columnwise_data is None:
-                    out = None
-                    del self._fp8_workspaces[cache_name]
 
-            is_debug = isinstance(quantizer, DebugQuantizer)
-            is_out_debug_tensor = out is not None and isinstance(out, DebugQuantizedTensor)
-            if is_debug != is_out_debug_tensor:
+        # Reset cache if workspace is invalid
+        if out is not None and quantizer is not None:
+            reset_cache = False
+            if isinstance(out, Float8TensorBase):
+                if (
+                    not is_non_tn_fp8_gemm_supported()
+                    and quantizer.columnwise_usage
+                    and out._transpose is None
+                ):
+                    reset_cache = True
+            elif isinstance(out, MXFP8TensorBase):
+                if quantizer.rowwise_usage and out._rowwise_data is None:
+                    reset_cache = True
+                elif quantizer.columnwise_usage and out._columnwise_data is None:
+                    reset_cache = True
+            if isinstance(out, DebugQuantizedTensor) != isinstance(quantizer, DebugQuantizer):
+                reset_cache = True
+            if reset_cache:
                 out = None
+                del self._fp8_workspaces[cache_name]
 
         # Gather cached Fp8 workspace if it's distributed
         # NOTE: FSDP sharding is supported only for Fp8 buffers and will not work
@@ -1339,6 +1371,15 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
             # Update cache
             if cache_name is not None:
                 self._fp8_workspaces[cache_name] = out
+
+            #print("self.fp8_meta: ", self.fp8_meta)
+
+            # state["scale_fwd"] = to_cpu(self.fp8_meta["scaling_fwd"].scale)
+            if isinstance(out, MXFP8TensorBase):
+                self.fp8_meta["scaling_fwd"] = out._rowwise_scale_inv.detach().clone().cpu()
+
+
+            #print("self._fp8_workspaces: ", self._fp8_workspaces)
             return out
 
         # Update workspace if needed
